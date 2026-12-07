@@ -9,6 +9,8 @@
 // CPPHTTPLIB_OPENSSL_SUPPORT is defined in CMakeLists.txt to enable HTTPS.
 // The bundled version uses a renamed namespace to avoid symbol conflicts.
 #include "httplib.hpp"
+#include <cstdlib>
+#include <string>
 #ifdef CPPHTTPLIB_OPENSSL_SUPPORT
 namespace httplib = duckdb_httplib_openssl; // NOLINT
 #else
@@ -38,6 +40,82 @@ private:
     int status_;
     std::string body_;
 };
+
+
+//! Host part of a URL such as "https://user@host:443/path" -> "host".
+inline std::string KeboolaUrlHost(std::string url) {
+    auto scheme = url.find("://");
+    if (scheme != std::string::npos) url = url.substr(scheme + 3);
+    url = url.substr(0, url.find_first_of("/?#"));
+    auto at = url.rfind('@');
+    if (at != std::string::npos) url = url.substr(at + 1);
+    if (!url.empty() && url[0] == '[') return url.substr(1, url.find(']') - 1);
+    return url.substr(0, url.find(':'));
+}
+
+//! True when NO_PROXY / no_proxy lists `host` ("*", exact names, or domain suffixes).
+inline bool KeboolaNoProxy(const std::string &host) {
+    const char *np = std::getenv("NO_PROXY");
+    if (!np || !*np) np = std::getenv("no_proxy");
+    if (!np || !*np) return false;
+    std::string list(np);
+    size_t pos = 0;
+    while (pos <= list.size()) {
+        size_t comma = list.find(',', pos);
+        std::string entry = list.substr(pos, comma == std::string::npos ? std::string::npos : comma - pos);
+        pos = comma == std::string::npos ? list.size() + 1 : comma + 1;
+        entry.erase(0, entry.find_first_not_of(" \t"));
+        entry.erase(entry.find_last_not_of(" \t") + 1);
+        if (entry.empty()) continue;
+        if (entry == "*") return true;
+        if (entry[0] == '*') entry.erase(0, 1);
+        if (!entry.empty() && entry[0] == '.') entry.erase(0, 1);
+        if (entry.empty()) continue;
+        if (host == entry) return true;
+        if (host.size() > entry.size() &&
+            host.compare(host.size() - entry.size(), entry.size(), entry) == 0 &&
+            host[host.size() - entry.size() - 1] == '.') {
+            return true;
+        }
+    }
+    return false;
+}
+
+//! cpp-httplib ignores the standard proxy / CA environment variables, which
+//! breaks the extension behind corporate egress proxies. Apply them here:
+//! HTTPS_PROXY / https_proxy for https:// targets (optionally with
+//! user:password@), NO_PROXY / no_proxy, and SSL_CERT_FILE for a custom CA
+//! bundle.
+template <typename C>
+inline void KeboolaConfigureClientFromEnv(C &cli, const std::string &target_url) {
+    // HTTPS_PROXY governs https:// targets only (plain-http URLs, e.g. a local
+    // fake Storage API in tests, connect directly).
+    const bool is_https = target_url.compare(0, 8, "https://") == 0;
+    const char *proxy = is_https ? std::getenv("HTTPS_PROXY") : nullptr;
+    if (is_https && (!proxy || !*proxy)) proxy = std::getenv("https_proxy");
+    if (proxy && *proxy && !KeboolaNoProxy(KeboolaUrlHost(target_url))) {
+        std::string p(proxy);
+        auto scheme = p.find("://");
+        if (scheme != std::string::npos) p = p.substr(scheme + 3);
+        p = p.substr(0, p.find('/'));
+        auto at = p.rfind('@');
+        if (at != std::string::npos) {
+            std::string creds = p.substr(0, at);
+            p = p.substr(at + 1);
+            auto sep = creds.find(':');
+            cli.set_proxy_basic_auth(creds.substr(0, sep),
+                                     sep == std::string::npos ? std::string() : creds.substr(sep + 1));
+        }
+        auto colon = p.rfind(':');
+        std::string host = colon == std::string::npos ? p : p.substr(0, colon);
+        int port = colon == std::string::npos ? 80 : std::atoi(p.c_str() + colon + 1);
+        cli.set_proxy(host, port);
+    }
+#ifdef CPPHTTPLIB_OPENSSL_SUPPORT
+    const char *ca = std::getenv("SSL_CERT_FILE");
+    if (ca && *ca) cli.set_ca_cert_path(ca);
+#endif
+}
 
 //! Lightweight HTTPS client wrapping cpp-httplib.
 //! Automatically adds X-StorageApi-Token header and retries on transient errors.
@@ -110,6 +188,7 @@ private:
         // httplib::Client(url) automatically selects SSL when the URL starts with https://
         httplib::Client cli(base_url_.c_str());
         cli.set_follow_location(true);
+        KeboolaConfigureClientFromEnv(cli, base_url_);
         cli.set_connection_timeout(30);
         cli.set_read_timeout(120);  // large bulk responses (e.g. 5000+ tables) may need more time
         cli.set_write_timeout(60);

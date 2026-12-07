@@ -57,6 +57,7 @@ int64_t ImporterClient::WriteTable(
 
     // Create httplib client directly (KeboolaHttpClient wrapper doesn't support multipart)
     httplib::Client cli(importer_url_.c_str());
+    KeboolaConfigureClientFromEnv(cli, importer_url_);
     cli.set_follow_location(true);
     cli.set_connection_timeout(30);
     cli.set_read_timeout(120);
@@ -149,6 +150,7 @@ int64_t ImporterClient::WriteTable(
 
     // Poll using a separate client pointed at the Storage API base URL
     httplib::Client poll_cli(storage_url_.c_str());
+    KeboolaConfigureClientFromEnv(poll_cli, storage_url_);
     poll_cli.set_follow_location(true);
     poll_cli.set_connection_timeout(30);
     poll_cli.set_read_timeout(30);
