@@ -83,6 +83,45 @@ def test_snapshot_loads_data(duckdb_con, keboola_token, keboola_url,
 
 
 # ---------------------------------------------------------------------------
+# 1b. SNAPSHOT projections and filters on non-leading columns
+# ---------------------------------------------------------------------------
+
+def test_snapshot_projection_and_filters(duckdb_con, keboola_token, keboola_url,
+                                         storage_api, test_table):
+    """Snapshot rows hold every column: projecting/filtering a non-leading column must
+    read that column, and AND / IN filters must actually filter."""
+    _upload_rows(storage_api, test_table["table_id"], SEED_ROWS)
+
+    duckdb_con.execute(f"""
+        ATTACH '{keboola_url}' AS kbc_snap_proj (
+            TYPE keboola,
+            TOKEN '{keboola_token}',
+            SNAPSHOT
+        )
+    """)
+    try:
+        ref = kbc_table_ref(test_table["table_id"]).replace("kbc.", "kbc_snap_proj.", 1)
+        values = duckdb_con.execute(f"SELECT value FROM {ref} ORDER BY value;").fetchall()
+        assert [v[0] for v in values] == ["snap_100", "snap_200", "snap_300"]
+
+        name = duckdb_con.execute(f"SELECT name FROM {ref} WHERE id = 's2';").fetchall()
+        assert name == [("SnapBob",)]
+
+        n_range = duckdb_con.execute(
+            f"SELECT count(*) FROM {ref} WHERE id >= 's1' AND id <= 's2';").fetchone()[0]
+        assert n_range == 2, f"range filter: expected 2, got {n_range}"
+
+        n_in = duckdb_con.execute(
+            f"SELECT count(*) FROM {ref} WHERE name IN ('SnapAlice', 'SnapCharlie');").fetchone()[0]
+        assert n_in == 2, f"IN filter: expected 2, got {n_in}"
+    finally:
+        try:
+            duckdb_con.execute("DETACH kbc_snap_proj;")
+        except Exception:
+            pass
+
+
+# ---------------------------------------------------------------------------
 # 2. SNAPSHOT is offline after load (no network calls during SELECT)
 # ---------------------------------------------------------------------------
 

@@ -158,6 +158,37 @@ def test_where_and(kbc, seeded_table):
 
 
 # ---------------------------------------------------------------------------
+# 7b. Filters on columns that are not first in the projection
+#
+# TableFilterSet keys are positions in the scan's projected column list, not
+# table column positions. These queries project/filter on non-leading columns
+# so that a mix-up sends the predicate to the wrong Snowflake column.
+# ---------------------------------------------------------------------------
+
+def test_where_on_unprojected_column(kbc, seeded_table):
+    """count(*) with a filter on `name` only projects `name`; it must filter `name`."""
+    ref = kbc_table_ref(seeded_table["table_id"])
+    n = kbc.execute(f"SELECT count(*) FROM {ref} WHERE name = 'Bob';").fetchone()[0]
+    assert n == 1, f"Expected 1 row for name = 'Bob', got {n}"
+
+
+def test_where_on_second_projected_column(kbc, seeded_table):
+    """Filter on `name` while also projecting `id` returns Bob's id."""
+    ref = kbc_table_ref(seeded_table["table_id"])
+    df = kbc.execute(f"SELECT id FROM {ref} WHERE name = 'Bob';").fetchdf()
+    assert df["id"].tolist() == ["2"], f"Expected ['2'], got {df['id'].tolist()}"
+
+
+def test_where_range_on_non_leading_column(kbc, seeded_table):
+    """A two-sided range on `value` must apply to `value`, not to `id`."""
+    ref = kbc_table_ref(seeded_table["table_id"])
+    df = kbc.execute(
+        f"SELECT name FROM {ref} WHERE value > '200' AND value < '500' ORDER BY name;"
+    ).fetchdf()
+    assert df["name"].tolist() == ["Charlie", "Diana"], f"Got {df['name'].tolist()}"
+
+
+# ---------------------------------------------------------------------------
 # 8. LIMIT
 # ---------------------------------------------------------------------------
 
