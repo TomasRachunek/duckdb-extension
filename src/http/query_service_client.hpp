@@ -51,14 +51,17 @@ public:
                                        int64_t offset);
 
 private:
-    //! Fetch all result pages for a completed job.
+    //! Fetch all result pages for a completed job: the first page (which carries
+    //! numberOfRows), then the remaining pages concurrently.
     QueryServiceResult FetchResults(const std::string &job_id, const std::string &statement_id);
 
     KeboolaHttpClient http_;
     std::string branch_id_;
     std::string workspace_id_;
 
-    static constexpr int QUERY_PAGE_SIZE = 10000;
+    static constexpr int QUERY_PAGE_SIZE = 50000;
+    //! Concurrent page requests when fetching a whole result set.
+    static constexpr size_t PARALLEL_FETCHES = 8;
     static constexpr int POLL_INITIAL_MS = 100;
     static constexpr double POLL_BACKOFF = 1.5;
     static constexpr int POLL_MAX_MS = 2000;

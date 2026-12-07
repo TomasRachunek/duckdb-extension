@@ -491,6 +491,8 @@ static unique_ptr<GlobalTableFunctionState> KeboolaScanInitGlobal(ClientContext 
             }
             gstate->next_fetch_offset = static_cast<int64_t>(gstate->page_rows.size());
             gstate->all_pages_fetched = !first_page.has_more;
+            gstate->page_size = static_cast<int64_t>(gstate->page_rows.size());
+            gstate->next_request_offset = gstate->next_fetch_offset;
         } catch (const std::exception &e) {
             throw IOException("Keboola scan failed for table '%s': %s",
                               bind.table_info.id, std::string(e.what()));
@@ -519,7 +521,28 @@ bool KeboolaScanGlobalState::FetchNextPage() {
     }
 
     try {
-        auto page = qsc->FetchResultPage(job_id, statement_id, next_fetch_offset);
+        QueryServiceResult page;
+        if (total_rows > 0 && page_size > 0) {
+            // Keep up to PREFETCH_PAGES requests in flight; consume them in order.
+            while (prefetch.size() < PREFETCH_PAGES && next_request_offset < total_rows) {
+                auto *client = qsc.get();
+                auto job = job_id;
+                auto stmt = statement_id;
+                int64_t off = next_request_offset;
+                next_request_offset += page_size;
+                prefetch.push_back(std::async(std::launch::async, [client, job, stmt, off]() {
+                    return client->FetchResultPage(job, stmt, off);
+                }));
+            }
+            if (prefetch.empty()) {
+                all_pages_fetched = true;
+                return false;
+            }
+            page = prefetch.front().get();
+            prefetch.pop_front();
+        } else {
+            page = qsc->FetchResultPage(job_id, statement_id, next_fetch_offset);
+        }
         page_rows.clear();
         page_rows.reserve(page.rows.size());
         for (auto &r : page.rows) {
@@ -532,7 +555,9 @@ bool KeboolaScanGlobalState::FetchNextPage() {
         }
         page_position = 0;
         next_fetch_offset += static_cast<int64_t>(page_rows.size());
-        all_pages_fetched = !page.has_more;
+        all_pages_fetched = (total_rows > 0 && page_size > 0)
+                                ? (prefetch.empty() && next_request_offset >= total_rows)
+                                : !page.has_more;
 
         if (page_rows.empty()) {
             all_pages_fetched = true;

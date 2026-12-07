@@ -3,7 +3,12 @@
 
 #include "duckdb/common/exception.hpp"
 
+#include <algorithm>
+#include <atomic>
 #include <chrono>
+#include <exception>
+#include <iterator>
+#include <mutex>
 #include <thread>
 #include <stdexcept>
 #include <string>
@@ -248,45 +253,68 @@ static int64_t ParseResultPageJson(yyjson_val *root, QueryServiceResult &result,
 
 QueryServiceResult QueryServiceClient::FetchResults(const std::string &job_id,
                                                       const std::string &statement_id) {
-    QueryServiceResult result;
-    int64_t offset = 0;
-    bool first_page = true;
-
-    while (true) {
-        std::string path = "/api/v1/queries/" + job_id + "/" + statement_id + "/results"
-                           "?offset=" + std::to_string(offset) +
-                           "&pageSize=" + std::to_string(QUERY_PAGE_SIZE);
-
-        std::string resp;
-        try {
-            resp = http_.Get(path);
-        } catch (const std::exception &e) {
-            throw IOException("Keboola QueryService: failed to fetch results (offset=%lld): %s",
-                              static_cast<long long>(offset), std::string(e.what()));
-        }
-
-        auto d = QSParseJson(resp, "fetch-results");
-        yyjson_val *root = yyjson_doc_get_root(d.doc);
-
-        int64_t page_row_count = ParseResultPageJson(root, result, first_page);
-        first_page = false;
-        offset += page_row_count;
-
-        // Determine if there are more pages.
-        if (result.total_rows > 0) {
-            if (offset >= result.total_rows) {
-                break;
-            }
-        } else if (page_row_count == 0) {
-            break;
-        }
-
-        // Safety: if this page was empty, stop to avoid infinite loop
-        if (page_row_count == 0) {
-            break;
-        }
+    // The result set stays on the Query Service and can be read at any offset,
+    // so after the first page (which tells us numberOfRows) the remaining pages
+    // are fetched concurrently. Sequential paging is latency-bound (~5k rows/s).
+    QueryServiceResult result = FetchResultPage(job_id, statement_id, 0);
+    if (!result.has_more || result.total_rows <= 0 || result.rows.empty()) {
+        result.has_more = false;
+        return result;
     }
-
+    const int64_t page = static_cast<int64_t>(result.rows.size());
+    std::vector<int64_t> offsets;
+    for (int64_t off = page; off < result.total_rows; off += page) {
+        offsets.push_back(off);
+    }
+    std::vector<QueryServiceResult> pages(offsets.size());
+    std::atomic<size_t> next {0};
+    std::mutex err_mutex;
+    std::exception_ptr first_error;
+    auto worker = [&]() {
+        while (true) {
+            size_t i = next.fetch_add(1);
+            if (i >= offsets.size()) {
+                return;
+            }
+            {
+                std::lock_guard<std::mutex> guard(err_mutex);
+                if (first_error) {
+                    return;
+                }
+            }
+            try {
+                pages[i] = FetchResultPage(job_id, statement_id, offsets[i]);
+            } catch (...) {
+                std::lock_guard<std::mutex> guard(err_mutex);
+                if (!first_error) {
+                    first_error = std::current_exception();
+                }
+                return;
+            }
+        }
+    };
+    size_t n_threads = std::min<size_t>(PARALLEL_FETCHES, offsets.size());
+    std::vector<std::thread> threads;
+    for (size_t t = 0; t < n_threads; t++) {
+        threads.emplace_back(worker);
+    }
+    for (auto &t : threads) {
+        t.join();
+    }
+    if (first_error) {
+        std::rethrow_exception(first_error);
+    }
+    result.rows.reserve(static_cast<size_t>(result.total_rows));
+    result.null_mask.reserve(static_cast<size_t>(result.total_rows));
+    for (auto &p : pages) {
+        std::move(p.rows.begin(), p.rows.end(), std::back_inserter(result.rows));
+        std::move(p.null_mask.begin(), p.null_mask.end(), std::back_inserter(result.null_mask));
+    }
+    if (static_cast<int64_t>(result.rows.size()) != result.total_rows) {
+        throw IOException("Keboola QueryService: expected %lld rows, received %lld",
+                          static_cast<long long>(result.total_rows),
+                          static_cast<long long>(result.rows.size()));
+    }
     result.has_more = false;
     return result;
 }

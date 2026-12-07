@@ -9,6 +9,8 @@
 #include "duckdb/common/types/value.hpp"
 
 #include <atomic>
+#include <deque>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -72,6 +74,14 @@ struct KeboolaScanGlobalState : public GlobalTableFunctionState {
     int64_t total_rows = -1;
     //! Whether all pages have been fetched from the Query Service.
     bool all_pages_fetched = false;
+    //! Pages requested ahead of consumption (declared after qsc so they are
+    //! destroyed - i.e. joined - before the client they use).
+    std::deque<std::future<QueryServiceResult>> prefetch;
+    //! Offset of the next page to request in the background.
+    int64_t next_request_offset = 0;
+    //! Rows per page as observed on the first page.
+    int64_t page_size = 0;
+    static constexpr size_t PREFETCH_PAGES = 8;
 
     // --- Column metadata ---
     //! DuckDB types for each projected data column.
